@@ -93,11 +93,20 @@ bool IMUResidual::Evaluate(double const *const *parameters, double *residuals,
   // gyroscope bias residual
   residual.block<3, 1>(12, 0) = biasGyroJ - biasGyroI;
 
-  Eigen::Matrix<double, 15, 15> sqrtInfoMatrix =
-      Eigen::LLT<Eigen::Matrix<double, 15, 15>>(
-          imuIntegration.getCovariance().inverse())
-          .matrixL()
-          .transpose();
+  Eigen::Matrix<double, 15, 15> cov = imuIntegration.getCovariance();
+  Eigen::Matrix<double, 15, 15> sqrtInfoMatrix;
+  if (cov.norm() < 1e-20) {
+    // Empty preintegration (no IMU data in interval) — zero weight, no constraint
+    sqrtInfoMatrix.setZero();
+  } else {
+    // Symmetrize and regularize to guard against near-singular covariance
+    cov = 0.5 * (cov + cov.transpose());
+    cov.diagonal().array() += 1e-12;
+    sqrtInfoMatrix = Eigen::LLT<Eigen::Matrix<double, 15, 15>>(cov.inverse())
+                         .matrixL()
+                         .transpose();
+    if (sqrtInfoMatrix.hasNaN()) sqrtInfoMatrix.setIdentity();
+  }
   residual = sqrtInfoMatrix * residual;
   // TODO
   // std::cout << "//////////" << std::endl << sqrtInfoMatrix << std::endl;

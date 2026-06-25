@@ -95,6 +95,22 @@ class RIO {
   double dopplerResidualWeight;
   double pointResidualWeight;
 
+  // IMU noise (can be overridden from config yaml)
+  double accNoise = 0.1;
+  double gyroNoise = 0.01;
+  double accBiasNoise = 0.001;
+  double gyroBiasNoise = 0.0001;
+
+  // Negate Doppler before use in velocity residual.
+  // Set true for sensors that report positive=approaching (e.g., Oculii Eagle).
+  // The original RIO ColoRadar convention is positive=receding (flipDoppler=false).
+  bool flipDoppler = false;
+
+  // Optional extrinsic override from config yaml
+  bool hasExtrinsicOverride = false;
+  Eigen::Vector3d exRadarToImuPosOverride;
+  Eigen::Quaterniond exRadarToImuQuatOverride;
+
   // ROS
   ros::NodeHandle nodeHandle;
   ros::Subscriber radarSub;
@@ -120,7 +136,7 @@ class RIO {
 
   // State
   bool init = false;
-  Eigen::Vector3d gravity;
+  Eigen::Vector3d gravity = Eigen::Vector3d::Zero();
   State::StateManager states;
   struct runtimeState {
     Eigen::Vector3d vec;

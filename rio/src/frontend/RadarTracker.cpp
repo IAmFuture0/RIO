@@ -293,6 +293,8 @@ void RadarTracker::trackAndDetectPoints(std::vector<Frame::RadarData> &points) {
       }
       status = searchCorrsponding(previousPoints, points, detectedPoints,
                                   undetectedPoints);
+      // Fallback matched against all points — use them all as static for Doppler residuals.
+      currentFrame.staticPoint = points;
     }
   }
   previousTrackingPoints = trackingPoints;
@@ -312,8 +314,17 @@ void RadarTracker::trackAndDetectPoints(std::vector<Frame::RadarData> &points) {
     currentFrame.unmatchedPoint[featureId] = pts;
   }
 
-  // std::cout << detectedPoints.size() << "\t" << undetectedPoints.size() <<
-  // std::endl;
+  // Hard cap: prevent O(N^2) growth (brute-force matching is O(trkPts × static)).
+  // Keep top MAX_TRACKING by count (most-observed = most stable for P2P factor).
+  const size_t MAX_TRACKING = 200;
+  if (trackingPoints.size() > MAX_TRACKING) {
+    std::partial_sort(trackingPoints.begin(), trackingPoints.begin() + MAX_TRACKING,
+                      trackingPoints.end(),
+                      [](const TrackingPointsInfo &a, const TrackingPointsInfo &b) {
+                        return a.count > b.count;
+                      });
+    trackingPoints.resize(MAX_TRACKING);
+  }
 
   hasPrediction = false;
 }

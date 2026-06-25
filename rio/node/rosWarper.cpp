@@ -17,6 +17,7 @@ void RIO::getParam() {
 
   ros::param::get("~useDopplerResidual", useDopplerResidual);
   ros::param::get("~usePoint2PointResidual", usePoint2PointResidual);
+  ros::param::get("~observationThreshold", observationThreshold);
 
   ros::param::get("~SigmaRange", SigmaRange);
   ros::param::get("~SigmaAzimuth", SigmaAzimuth);
@@ -42,6 +43,26 @@ void RIO::getParam() {
   int radarTypeInt = 0;
   ros::param::get("~radarType", radarTypeInt);
   radarType = static_cast<RadarType>(radarTypeInt);
+
+  // IMU noise overrides (optional; defaults match original hardcoded values)
+  ros::param::get("~accNoise", accNoise);
+  ros::param::get("~gyroNoise", gyroNoise);
+  ros::param::get("~accBiasNoise", accBiasNoise);
+  ros::param::get("~gyroBiasNoise", gyroBiasNoise);
+
+  ros::param::get("~flipDoppler", flipDoppler);
+
+  // Radar-to-IMU extrinsic override (optional; sensor-specific defaults apply if absent)
+  // exRadarToImuPos: [x, y, z]  (translation of radar origin in IMU frame)
+  // exRadarToImuQuat: [x, y, z, w]  (rotation from radar frame to IMU frame)
+  std::vector<double> exPos, exQuat;
+  if (ros::param::get("~exRadarToImuPos", exPos) && exPos.size() == 3 &&
+      ros::param::get("~exRadarToImuQuat", exQuat) && exQuat.size() == 4) {
+    hasExtrinsicOverride = true;
+    exRadarToImuPosOverride = Eigen::Vector3d{exPos[0], exPos[1], exPos[2]};
+    exRadarToImuQuatOverride = Eigen::Quaterniond{exQuat[3], exQuat[0], exQuat[1], exQuat[2]};
+    exRadarToImuQuatOverride.normalize();
+  }
 
   // Print parameters
   std::cout << "useWeightedResiduals: " << useWeightedResiduals << std::endl
@@ -220,7 +241,7 @@ std::vector<Frame::RadarData> RIO::decodeRadarMsg_ColoRadar(
     currentData.range = range;
     currentData.doppler = velocity;
     currentData.rcs = intensity;
-    // Frame::RadarData::xyzToAngles(currentData);
+    Frame::RadarData::xyzToAngles(currentData);
     // Frame::RadarData::intensityToRCS(currentData);
     result.emplace_back(currentData);
 
@@ -292,18 +313,18 @@ Residuals::Preintegration RIO::imuPreintegration(ros::Time start,
                                      Eigen::Vector3d{0, 0, 0},
                                      predState.accBias,
                                      predState.gyroBias,
-                                     0.1,
-                                     0.01,
-                                     0.001,
-                                     0.0001};
+                                     accNoise,
+                                     gyroNoise,
+                                     accBiasNoise,
+                                     gyroBiasNoise};
   Residuals::Preintegration result{dataBuffer.front().accData,
                                    dataBuffer.front().gyroData,
                                    predState.accBias,
                                    predState.gyroBias,
-                                   0.1,
-                                   0.01,
-                                   0.001,
-                                   0.0001};
+                                   accNoise,
+                                   gyroNoise,
+                                   accBiasNoise,
+                                   gyroBiasNoise};
   for (auto data = dataBuffer.begin(); data != dataBuffer.end(); data++) {
     if (data == dataBuffer.begin()) {
       result.propagate((data->receivedTime - start).toSec(), data->accData,
@@ -323,6 +344,7 @@ Residuals::Preintegration RIO::imuPreintegration(ros::Time start,
 
 void RIO::constructFactor(std::vector<Frame::RadarData> &frameRadarData,
                           const ros::Time &timeStamp) {
+  auto cf0 = ros::WallTime::now();
   Residuals::Preintegration preintegration =
       imuPreintegration(radarData.data.back().receivedTime, timeStamp);
   // initial guess
@@ -354,13 +376,27 @@ void RIO::constructFactor(std::vector<Frame::RadarData> &frameRadarData,
   Frame::RadarFrame frame;
   scan2scanTracker.setPrediction(curRotRadar, curVecRadar, predRotRadar,
                                  predVecRadar, -velInRadar);
+  auto cf1 = ros::WallTime::now();
   frame = scan2scanTracker.trackPoints(frameRadarData, timeStamp);
+  auto cf2 = ros::WallTime::now();
 
   radarData.data.emplace_back(frame);
   radarData.data.back().gyroData = imuData.data.back().gyroData;
   radarFeatureFactor.pushBack(radarData.data.back());
+  auto cf3 = ros::WallTime::now();
   imuFeatureFactor.pushBack(preintegration, states.imuStateNum - 1,
                             states.imuStateNum);
+  auto cf4 = ros::WallTime::now();
+
+  double ms_imu = (cf1-cf0).toSec()*1000, ms_track = (cf2-cf1).toSec()*1000;
+  double ms_pb = (cf3-cf2).toSec()*1000;
+  if (ms_imu + ms_track + ms_pb > 10) {
+    ROS_WARN_STREAM("CF imu=" << ms_imu << "ms track=" << ms_track
+                    << "ms push=" << ms_pb
+                    << "ms trkPts=" << frame.matchedPoint.size()
+                    << "+" << frame.unmatchedPoint.size()
+                    << " static=" << frame.staticPoint.size());
+  }
 }
 
 void RIO::optimizer() {
@@ -368,7 +404,7 @@ void RIO::optimizer() {
   ceres::Solver::Options option;
   ceres::Solver::Summary summary;
 
-  option.linear_solver_type = ceres::DENSE_SCHUR;
+  option.linear_solver_type = ceres::SPARSE_NORMAL_CHOLESKY;
   option.max_solver_time_in_seconds = 0.2;
   option.max_num_iterations = 20;
   option.trust_region_strategy_type = ceres::LEVENBERG_MARQUARDT;
@@ -378,11 +414,26 @@ void RIO::optimizer() {
   option.logging_type = ceres::PER_MINIMIZER_ITERATION;
 #endif
 
+  auto ta = ros::WallTime::now();
   initStates();
   constructProblem(problem);
+  auto tb = ros::WallTime::now();
   ceres::Solve(option, &problem, &summary);
-  // std::cout << summary.FullReport() << std::endl;
-  recoverState(ceres::CONVERGENCE);
+  auto tc = ros::WallTime::now();
+  double ms_setup = (tb-ta).toSec()*1000, ms_solve = (tc-tb).toSec()*1000;
+  if (ms_setup + ms_solve > 50) {
+    ROS_WARN_STREAM("OPT setup=" << ms_setup << "ms solve=" << ms_solve
+                    << "ms term=" << ceres::TerminationTypeToString(summary.termination_type));
+  }
+  // Accept CONVERGENCE and NO_CONVERGENCE (partial result still better than raw IMU).
+  // Only reject FAILURE / NUMERICAL_FAILURE (NaN or singular system).
+  bool useCeresResult = (summary.termination_type == ceres::CONVERGENCE ||
+                         summary.termination_type == ceres::NO_CONVERGENCE);
+  if (!useCeresResult) {
+    ROS_WARN_STREAM("Ceres numerical failure: "
+                    << ceres::TerminationTypeToString(summary.termination_type));
+  }
+  recoverState(useCeresResult ? ceres::CONVERGENCE : ceres::FAILURE);
 }
 
 void RIO::initStates() {
@@ -424,56 +475,59 @@ void RIO::initStates() {
 }
 
 void RIO::recoverState(ceres::TerminationType type) {
-  if (type != ceres::CONVERGENCE) {
+  if (type == ceres::CONVERGENCE) {
+    predState.vec.x() =
+        states.basicState[states.basicStateNum - 1].positionParams[0];
+    predState.vec.y() =
+        states.basicState[states.basicStateNum - 1].positionParams[1];
+    predState.vec.z() =
+        states.basicState[states.basicStateNum - 1].positionParams[2];
+
+    predState.rot.x() =
+        states.basicState[states.basicStateNum - 1].rotationParams[0];
+    predState.rot.y() =
+        states.basicState[states.basicStateNum - 1].rotationParams[1];
+    predState.rot.z() =
+        states.basicState[states.basicStateNum - 1].rotationParams[2];
+    predState.rot.w() =
+        states.basicState[states.basicStateNum - 1].rotationParams[3];
+
+    predState.vel.x() =
+        states.imuState[states.basicStateNum - 1].velocityParams[0];
+    predState.vel.y() =
+        states.imuState[states.basicStateNum - 1].velocityParams[1];
+    predState.vel.z() =
+        states.imuState[states.basicStateNum - 1].velocityParams[2];
+
+    predState.accBias.x() =
+        states.imuState[states.basicStateNum - 1].biasAccParams[0];
+    predState.accBias.y() =
+        states.imuState[states.basicStateNum - 1].biasAccParams[1];
+    predState.accBias.z() =
+        states.imuState[states.basicStateNum - 1].biasAccParams[2];
+
+    predState.gyroBias.x() =
+        states.imuState[states.basicStateNum - 1].biasGyroParams[0];
+    predState.gyroBias.y() =
+        states.imuState[states.basicStateNum - 1].biasGyroParams[1];
+    predState.gyroBias.z() =
+        states.imuState[states.basicStateNum - 1].biasGyroParams[2];
+
+    radarExParam.vec.x() = states.exRadarToImu.positionParams[0];
+    radarExParam.vec.y() = states.exRadarToImu.positionParams[1];
+    radarExParam.vec.z() = states.exRadarToImu.positionParams[2];
+
+    radarExParam.rot.x() = states.exRadarToImu.rotationParams[0];
+    radarExParam.rot.y() = states.exRadarToImu.rotationParams[1];
+    radarExParam.rot.z() = states.exRadarToImu.rotationParams[2];
+    radarExParam.rot.w() = states.exRadarToImu.rotationParams[3];
+  } else {
     ROS_ERROR("Optimization failed");
-    return;
+    // predState keeps the IMU-propagated value from constructFactor
   }
-  predState.vec.x() =
-      states.basicState[states.basicStateNum - 1].positionParams[0];
-  predState.vec.y() =
-      states.basicState[states.basicStateNum - 1].positionParams[1];
-  predState.vec.z() =
-      states.basicState[states.basicStateNum - 1].positionParams[2];
 
-  predState.rot.x() =
-      states.basicState[states.basicStateNum - 1].rotationParams[0];
-  predState.rot.y() =
-      states.basicState[states.basicStateNum - 1].rotationParams[1];
-  predState.rot.z() =
-      states.basicState[states.basicStateNum - 1].rotationParams[2];
-  predState.rot.w() =
-      states.basicState[states.basicStateNum - 1].rotationParams[3];
-
-  predState.vel.x() =
-      states.imuState[states.basicStateNum - 1].velocityParams[0];
-  predState.vel.y() =
-      states.imuState[states.basicStateNum - 1].velocityParams[1];
-  predState.vel.z() =
-      states.imuState[states.basicStateNum - 1].velocityParams[2];
-
-  predState.accBias.x() =
-      states.imuState[states.basicStateNum - 1].biasAccParams[0];
-  predState.accBias.y() =
-      states.imuState[states.basicStateNum - 1].biasAccParams[1];
-  predState.accBias.z() =
-      states.imuState[states.basicStateNum - 1].biasAccParams[2];
-
-  predState.gyroBias.x() =
-      states.imuState[states.basicStateNum - 1].biasGyroParams[0];
-  predState.gyroBias.y() =
-      states.imuState[states.basicStateNum - 1].biasGyroParams[1];
-  predState.gyroBias.z() =
-      states.imuState[states.basicStateNum - 1].biasGyroParams[2];
-
-  radarExParam.vec.x() = states.exRadarToImu.positionParams[0];
-  radarExParam.vec.y() = states.exRadarToImu.positionParams[1];
-  radarExParam.vec.z() = states.exRadarToImu.positionParams[2];
-
-  radarExParam.rot.x() = states.exRadarToImu.rotationParams[0];
-  radarExParam.rot.y() = states.exRadarToImu.rotationParams[1];
-  radarExParam.rot.z() = states.exRadarToImu.rotationParams[2];
-  radarExParam.rot.w() = states.exRadarToImu.rotationParams[3];
-
+  // Always slide the window when full — prevents basicStateNum from overflowing
+  // the fixed-size basicState/imuState arrays (ARRAY_SIZE = MAX_WINDOWS_SIZE + 1).
   if (states.basicStateNum > State::MAX_WINDOWS_SIZE) {
     for (int i = 0; i < states.basicStateNum - 1; i++) {
       states.basicState[i].positionParams[0] =
@@ -593,14 +647,17 @@ void RIO::constructDopplerResiduals(ceres::Problem &problem) {
       problem.SetParameterBlockConstant(staticPointState +
                                         3 * staticPointCount);
 
+      // Oculii Eagle reports positive=approaching; ColoRadar uses positive=receding.
+      // flipDoppler=true negates so the residual always sees positive=receding.
+      double dopplerVal = flipDoppler ? point.doppler : -point.doppler;
       Residuals::RadarImuVelocityResidual *costFn;
       if (useWeightedResiduals) {
         costFn = new Residuals::RadarImuVelocityResidual(
-            angularVel, -point.doppler, point.azimuth, point.elevation,
+            angularVel, dopplerVal, point.azimuth, point.elevation,
             SigmaAzimuth, SigmaElevation, maxVelInfoGain);
       } else {
         costFn = new Residuals::RadarImuVelocityResidual(
-            angularVel, -point.doppler, dopplerResidualWeight);
+            angularVel, dopplerVal, dopplerResidualWeight);
       }
       problem.AddResidualBlock(costFn, nullptr,
                                states.basicState[offset].rotationParams,
@@ -618,7 +675,8 @@ void RIO::constructPoint2PointResiduals(ceres::Problem &problem) {
   states.pointNum = 0;
   for (auto &point : radarFeatureFactor.pointRelation) {
     if (point.frameId.size() < observationThreshold) continue;
-    std::vector<int> stateIndex(point.frameId.size());
+    if (states.pointNum >= State::MAX_POINT_FEATURE_SIZE) break;
+    std::vector<int> stateIndex(point.frameId.size(), -1);
     for (int i = 0; i < point.frameId.size(); i++) {
       for (int j = 0; j < radarFeatureFactor.frameRelation.size(); j++)
         if (radarFeatureFactor.frameRelation[j].radarFrameId ==
@@ -647,6 +705,7 @@ void RIO::constructPoint2PointResiduals(ceres::Problem &problem) {
     problem.AddParameterBlock(states.pointState[states.pointNum].positionParams,
                               3);
     for (int i = 0; i < point.frameId.size(); i++) {
+      if (stateIndex[i] < 0) continue;  // frame slid out of window
       auto data = point.measurement[i];
       int observationCount = point.frameId.size();
       int pointNum = radarFeatureFactor.pointRelation.size();
@@ -735,8 +794,11 @@ void RIO::publish(const ros::Time &timeStamp) {
 }
 
 void RIO::radarCallback(const sensor_msgs::PointCloud2 &msg) {
+  static int radarCallbackCount = 0;
+  radarCallbackCount++;
+
   if (imuData.size() <= 0) {
-    ROS_ERROR("No imu data");
+    ROS_ERROR_STREAM("radarCallback #" << radarCallbackCount << ": no IMU data, skipping");
     return;
   }
 
@@ -757,14 +819,26 @@ void RIO::radarCallback(const sensor_msgs::PointCloud2 &msg) {
     return;
   }
 
+  auto t0 = ros::WallTime::now();
+
   // Construct factor
   constructFactor(frameRadarData, msg.header.stamp);
+  auto t1 = ros::WallTime::now();
 
   // Optimize
   optimizer();
+  auto t2 = ros::WallTime::now();
 
   // Publish
   publish(msg.header.stamp);
+  auto t3 = ros::WallTime::now();
+
+  double ms_cf = (t1-t0).toSec()*1000, ms_opt = (t2-t1).toSec()*1000, ms_pub = (t3-t2).toSec()*1000;
+  if (ms_cf + ms_opt + ms_pub > 50) {  // log frames > 50ms
+    ROS_WARN_STREAM("CB#" << radarCallbackCount
+                    << " ptRel=" << radarFeatureFactor.pointRelation.size()
+                    << " CF=" << ms_cf << "ms OPT=" << ms_opt << "ms PUB=" << ms_pub << "ms");
+  }
 }
 
 static int initCounter = 0;
@@ -772,7 +846,10 @@ void RIO::imuCallback(const sensor_msgs::Imu &msg) {
   auto frame = Frame::IMUFrame();
   Eigen::Vector3d acc;
   Eigen::Vector3d gyro;
-  if (radarType == ARS548) {
+  // When custom extrinsics are provided via YAML, the calibration is in the raw
+  // IMU frame, so do NOT apply the ColoRadar y,z flip. The flip is a hardcoded
+  // workaround for the ColoRadar IMU's non-standard mounting orientation.
+  if (hasExtrinsicOverride || radarType == ARS548) {
     acc = Eigen::Vector3d{msg.linear_acceleration.x, msg.linear_acceleration.y,
                           msg.linear_acceleration.z};
     gyro = Eigen::Vector3d{msg.angular_velocity.x, msg.angular_velocity.y,
@@ -806,7 +883,10 @@ void RIO::imuCallback(const sensor_msgs::Imu &msg) {
       predState.accBias.setZero();
       predState.gyroBias.setZero();
 
-      if (radarType == ARS548) {
+      if (hasExtrinsicOverride) {
+        radarExParam.vec = exRadarToImuPosOverride;
+        radarExParam.rot = exRadarToImuQuatOverride;
+      } else if (radarType == ARS548) {
         radarExParam.vec.setZero();
         radarExParam.vec.z() = -0.05;
         radarExParam.rot.setIdentity();
@@ -939,5 +1019,9 @@ void RIO::initRIO() {
   scan2scanTracker.setMatchingThreshold(1, 0.3);
   scan2scanTracker.setMatchingParameters(
       SigmaRange, SigmaAzimuth, SigmaElevation, numSigma, useRCSFilter);
-  scan2scanTracker.setPredictedVelocityThreshold(0.3);
+  // 0.3 m/s is too tight when velocity estimate is near-zero at startup —
+  // all static points get rejected, giving zero Doppler residuals forever.
+  // 2.0 m/s covers typical walking speed so stationary objects are classified
+  // as static even before the velocity estimate converges.
+  scan2scanTracker.setPredictedVelocityThreshold(2.0);
 }
